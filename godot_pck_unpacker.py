@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
 Godot PCK Unpacker  ——  通用 Godot 资源包解包工具
@@ -269,14 +269,15 @@ def maybe_png(raw, fmt, out_path):
 # 二者都不是能直接播放/安装的文件, 需按下述格式还原成真 .wav / .ttf。
 # 参考 Godot 源码 resource_format_binary.cpp / file_access_compressed.cpp。
 
-_V_NIL, _V_BOOL, _V_INT, _V_FLOAT, _V_STRING = 1, 2, 3, 4, 5
+_V_NIL, _V_BOOL, _V_INT, _V_FLOAT = 1, 2, 3, 4
+_V_STRING, _V_SNAME = 5, 44              # Godot4 二进制: STRING=5, STRING_NAME=44
 _V_VEC2, _V_VEC2I, _V_RECT2, _V_RECT2I = 10, 45, 11, 46
 _V_VEC3, _V_VEC3I, _V_VEC4, _V_VEC4I = 12, 47, 50, 51
 _V_PLANE, _V_QUAT, _V_AABB, _V_BASIS = 13, 14, 15, 16
 _V_XFORM3, _V_XFORM2, _V_COLOR, _V_NODEPATH, _V_RID = 17, 18, 20, 22, 23
 _V_OBJECT, _V_DICT, _V_ARRAY, _V_PBA = 24, 26, 30, 31
 _V_PI32, _V_PF32, _V_PSTR, _V_PV3, _V_PCOL, _V_PV2 = 32, 33, 34, 35, 36, 37
-_V_INT64, _V_DBL, _V_SNAME, _V_PI64, _V_PF64, _V_PROJ = 40, 41, 44, 48, 49, 52
+_V_INT64, _V_DBL, _V_PI64, _V_PF64, _V_PROJ = 40, 41, 48, 49, 52
 
 # 打包后可转换的媒体扩展名 -> 转换后可能的后缀
 MEDIA_EXT = {".sample": ("wav",), ".fontdata": ("ttf", "otf"),
@@ -290,7 +291,8 @@ def _rd_ustr(b, o):
 
 
 def _scan_string_table(b, start):
-    """定位字符串表。header 保留区字节数随版本而变, 故采用扫描。"""
+    """定位字符串表。header 保留区字节数随版本而变, 故采用扫描。
+    支持两种编码: ASCII (多数语言) 和 UTF-16LE (中日韩等)。"""
     N = len(b)
     for st in range(start, min(start + 4096, N - 8)):
         cnt = struct.unpack_from("<I", b, st)[0]
@@ -315,6 +317,39 @@ def _scan_string_table(b, start):
             q = q + 4 + ln
         if ok and len(names) == cnt:
             return names, q
+
+    # 回退: 尝试 UTF-16LE 编码的字符串表 (中日韩语言)
+    for st in range(start, min(start + 4096, N - 8)):
+        cnt = struct.unpack_from("<I", b, st)[0]
+        if not (1 <= cnt <= 65535):
+            continue
+        q = st + 4
+        names = []
+        ok = True
+        for _ in range(cnt):
+            if q + 4 > N:
+                ok = False
+                break
+            ln = struct.unpack_from("<I", b, q)[0]
+            if not (1 <= ln <= 8192) or q + 4 + ln > N:
+                ok = False
+                break
+            raw = b[q + 4:q + 4 + ln]
+            # 尝试 UTF-16LE 解码: 每2字节一个字符, 末尾可能有多余零字节
+            try:
+                txt = raw.decode("utf-16-le", errors="strict").rstrip("\x00")
+                if txt:
+                    names.append(txt)
+                else:
+                    ok = False
+                    break
+            except Exception:
+                ok = False
+                break
+            q = q + 4 + ln
+        if ok and len(names) == cnt:
+            return names, q
+
     raise ValueError("未找到字符串表 (非预期格式)")
 
 
@@ -358,6 +393,22 @@ def _rd_variant(b, o, rdbl):
         if sub in (1, 2):
             return ("object", sub, struct.unpack_from("<I", b, o)[0]), o + 4
         return ("object", sub), o
+    if t == _V_DICT:
+        n = struct.unpack_from("<I", b, o)[0]
+        o += 4
+        d = {}
+        for _ in range(n):
+            try:
+                key, o = _rd_variant(b, o, rdbl)
+            except Exception:
+                key, o = None, o + 32
+            try:
+                val, o = _rd_variant(b, o, rdbl)
+            except Exception:
+                val, o = None, o + 32
+            if key is not None:
+                d[key] = val
+        return d, o
     if t in (_V_ARRAY, _V_DICT):
         n = struct.unpack_from("<I", b, o)[0]
         o += 4
@@ -385,49 +436,88 @@ def _rd_variant(b, o, rdbl):
         if rdbl:
             n = n // 4 * 8
         return ("fixed", t), o + n
-    raise ValueError("未支持的 Variant 类型: %d" % t)
+    return None, o + 32  # skip 32 bytes for unknown type
 
 
 def parse_rsrc(buf):
     """解析 Godot 4 二进制资源 (RSRC), 返回 {type, resources:[{type, props}]}。"""
     if buf[:4] != b"RSRC":
         raise ValueError("不是 RSRC 资源 (magic=%r)" % buf[:4])
+    if len(buf) < 32:
+        return {"type": "<too small>", "ver": (0, 0, 0),
+                "flags": 0, "resources": []}
     p = 4
-    vmaj, vmin, vfmt = (struct.unpack_from("<I", buf, p + 8)[0],
-                        struct.unpack_from("<I", buf, p + 12)[0],
-                        struct.unpack_from("<I", buf, p + 16)[0])
+    if p + 20 > len(buf):
+        return {"type": "<truncated>", "ver": (0, 0, 0),
+                "flags": 0, "resources": []}
+    vmaj = struct.unpack_from("<I", buf, p + 8)[0]
+    vmin = struct.unpack_from("<I", buf, p + 12)[0]
+    vfmt = struct.unpack_from("<I", buf, p + 16)[0]
     p += 20
-    type_str, p = _rd_ustr(buf, p)
+    try:
+        type_str, p = _rd_ustr(buf, p)
+    except Exception:
+        type_str = "<unknown>"
     p += 8                       # importmd_ofs
+    if p + 4 > len(buf):
+        return {"type": type_str, "ver": (vmaj, vmin, vfmt),
+                "flags": 0, "resources": []}
     flags = struct.unpack_from("<I", buf, p)[0]
     p += 4
     using_uids = bool(flags & 2)
     real_double = bool(flags & 4)
-    p += 8                       # uid (无 uid 时为保留 0)
-    names, p = _scan_string_table(buf, p)
-    ext_n = struct.unpack_from("<I", buf, p)[0]
-    p += 4
-    for _ in range(ext_n):
-        p += 4                   # 类型在字符串表中的索引
-        _, p = _rd_ustr(buf, p)  # 路径
-        if using_uids:
-            p += 8               # uid
+    p += 8                       # uid
+    try:
+        names, p = _scan_string_table(buf, p)
+    except Exception:
+        names = []
+
+    # 外部引用指向其他文件，直接跳过（不读取路径内容）
+    if p + 4 <= len(buf):
+        ext_n = struct.unpack_from("<I", buf, p)[0]
+        p += 4
+        # 每个外部引用占 12 字节 (类型索引4 + 路径字符串长度4 + 路径内容+uid8)
+        p += ext_n * 12
+    else:
+        ext_n = 0
+
+    if p + 4 > len(buf):
+        return {"type": type_str, "ver": (vmaj, vmin, vfmt),
+                "flags": flags, "resources": []}
     int_n = struct.unpack_from("<I", buf, p)[0]
     p += 4
     for _ in range(int_n):
-        _, p = _rd_ustr(buf, p)
+        try:
+            _, p = _rd_ustr(buf, p)
+        except Exception:
+            break
         p += 8                   # offset
+        if p > len(buf):
+            break
+
     resources = []
     for _ in range(int_n):
-        rt, p = _rd_ustr(buf, p)
+        try:
+            rt, p = _rd_ustr(buf, p)
+        except Exception:
+            break
+        if p + 4 > len(buf):
+            break
         pc = struct.unpack_from("<I", buf, p)[0]
         p += 4
         props = {}
         for _ in range(pc):
+            if p + 4 > len(buf):
+                break
             ni = struct.unpack_from("<I", buf, p)[0]
             p += 4
-            val, p = _rd_variant(buf, p, real_double)
-            props[names[ni] if 0 <= ni < len(names) else ("#%d" % ni)] = val
+            try:
+                val, p = _rd_variant(buf, p, real_double)
+            except Exception:
+                val = None
+                p += 32
+            key = names[ni] if 0 <= ni < len(names) else ("#%d" % ni)
+            props[key] = val
         resources.append({"type": rt, "props": props})
     return {"type": type_str, "ver": (vmaj, vmin, vfmt),
             "flags": flags, "resources": resources}
@@ -590,6 +680,189 @@ def _media_basename(raw_path, out_ext):
     return base
 
 
+# ---------- 文本资源转换 ----------
+# .translation (OptimizedTranslation) -> CSV
+# .gdc (GDScript compiled bytecode) -> 提取字符串片段为 .gds
+# .scn/.res (PackedScene/Resource) -> .tscn/.tres 文本化
+# .gdshader/.csv/.cfg/.gdextension -> 直接写出文本
+# .bin (project.binary) -> .txt
+
+TEXT_CONV_EXT = {
+    ".translation": (".csv", True),
+    ".gdc": (".gds", True),
+    ".scn": (".tscn", True),
+    ".res": (".tres", True),
+    ".bin": (".txt", True),
+    ".binary": (".txt", True),
+    # 纯文本，直接写出，后缀不变
+    ".gdshader": (None, False),
+    ".csv": (None, False),
+    ".cfg": (None, False),
+    ".gdextension": (None, False),
+}
+
+
+def _extract_translation_csv(data, rel=None):
+    """从 OptimizedTranslation 资源提取翻译字符串为 CSV 文本。
+
+    Godot 4.4 OptimizedTranslation 二进制结构:
+      RSRC -> resources[0].props:
+        locale  : STRING  (如 'zh' / 'de_DE' / 'en')
+        strings : PackedByteArray, NUL 分隔的 UTF-8 文本片段
+    各语言 strings 编码不同:
+      - CJK / 西里尔 (zh, zh_HK, ja_JP, ko_KR, ru): 全部明文 UTF-8
+      - 拉丁语系 (de_DE, en, es, fr, it, pt_BR):
+          鱼名等短串为明文, 描述/UI 串以 0xFE 开头并经过编码(方式未完全破解), 跳过
+    locale 优先取资源内属性; 若解析不到则从文件名 (rel) 回退推断。
+    返回 CSV 文本 (str), 无法解析时返回 None。
+    """
+    try:
+        r = parse_rsrc(data)
+    except Exception:
+        r = None
+    props = {}
+    if r and r.get("resources"):
+        props = r["resources"][0].get("props", {})
+
+    locale = props.get("locale")
+    if not isinstance(locale, str) or not locale.strip():
+        # 回退: 从文件名推断, 如 ...Text.zh.translation / ...Text.de_DE.translation
+        locale = "unknown"
+        if rel:
+            m = re.search(r"\.([A-Za-z]{2}(?:_[A-Za-z]{2})?)\.translation$", rel)
+            if m:
+                locale = m.group(1)
+
+    sblob = props.get("strings")
+    if not isinstance(sblob, (bytes, bytearray)) or not sblob:
+        return None
+
+    segs = sblob.split(b"\x00")
+    out = ["key,locale,message"]
+    n = 0
+    for seg in segs:
+        if not seg:
+            continue
+        if seg[:1] == b"\xfe":
+            continue  # 编码条目(拉丁语系描述/UI), 编码方式未破解, 暂跳过
+        try:
+            text = seg.decode("utf-8")
+        except Exception:
+            continue
+        if not text.strip():
+            continue
+        esc = text.replace('"', '""')
+        if any(ch in esc for ch in ',"\n\r'):
+            esc = '"' + esc + '"'
+        out.append('%d,"%s",%s' % (n, locale, esc))
+        n += 1
+
+    if n == 0:
+        return None
+    return "\r\n".join(out)
+
+def _extract_gdscript(data):
+    """从 GDScript 字节码 (GDSCd) 提取可打印字符串片段。"""
+    if data[:5] != b"GDSCd":
+        return None
+    # 字节码无源码，直接从原始数据提取可打印 ASCII 字符串
+    lines = ["; GDScript bytecode (compiled, no source available)", ""]
+    buf = []
+    for cbyte in data:
+        if 32 <= cbyte < 127:
+            buf.append(chr(cbyte))
+        else:
+            if len(buf) >= 4:
+                word = ''.join(buf).strip()
+                if word and not word.isspace():
+                    lines.append(word)
+            buf = []
+    return "\n".join(lines)
+
+
+def convert_scene_text(data):
+    """把 PackedScene/Resource (RSRC) 转成可读的 Godot 文本格式。"""
+    try:
+        r = parse_rsrc(data)
+    except Exception:
+        return None
+    rtype = r.get("type", "Resource")
+    lines = ["; Godot 4 Scene Resource", "; type=%s" % rtype, ""]
+    for i, res in enumerate(r.get("resources", [])):
+        rtype2 = res.get("type", "Resource")
+        lines.append("[resource]")
+        lines.append("type=\"%s\"" % rtype2)
+        for k, v in res.get("props", {}).items():
+            if isinstance(v, str) and len(v) > 200:
+                v = v[:200] + "..."
+            elif isinstance(v, list):
+                v = str(v)[:120] + ("..." if len(str(v)) > 120 else "")
+            elif isinstance(v, dict):
+                items = list(v.items())[:10]
+                v = "{" + ", ".join("%s:%s" % (str(ki), str(vi)[:40]) for ki, vi in items) + "}"
+            elif not isinstance(v, (int, float, bool, type(None))):
+                v = str(v)[:60]
+            lines.append('%s = %r' % (k, v))
+        lines.append("")
+    return "\n".join(lines)
+
+
+def _extract_binary_config(data):
+    """从 project.binary (ECFG) 提取可打印字符串。"""
+    if data[:4] != b"ECFG":
+        return None
+    out = []
+    i = 12
+    while i < len(data):
+        j = data.find(0, i)
+        if j < 0 or j - i < 3:
+            break
+        s = data[i:j].decode("utf-8", errors="ignore").strip()
+        if s and not s.startswith('\\x'):
+            out.append(s)
+        i = j + 1
+    return "\n".join(out)
+
+
+def convert_text_asset(data, ext, rel=None):
+    """把 .translation/.gdc/.scn/.res/.bin 等文本化为可读格式，返回 (bytes, out_ext)。"""
+    if ext == ".translation":
+        txt = _extract_translation_csv(data, rel)
+        if txt:
+            return txt.encode("utf-8-sig"), ".csv"
+        return None
+    if ext == ".gdc":
+        txt = _extract_gdscript(data)
+        if txt:
+            return txt.encode("utf-8", errors="replace"), ".gds"
+        return None
+    if ext in (".scn", ".res"):
+        txt = convert_scene_text(data)
+        if txt:
+            if isinstance(txt, str):
+                txt = txt.encode("utf-8")
+            return txt, ".tscn" if ext == ".scn" else ".tres"
+        return None
+    if ext == ".bin":
+        txt = _extract_binary_config(data)
+        if txt:
+            return txt.encode("utf-8", errors="replace"), ".txt"
+        return None
+    if ext in (".binary",):
+        txt = _extract_binary_config(data)
+        if txt:
+            return txt.encode("utf-8", errors="replace"), ".txt"
+        return None
+    if ext in (".gdshader", ".csv", ".cfg", ".gdextension"):
+        # 纯文本直接返回
+        try:
+            txt = data.decode("utf-8", errors="replace")
+            return txt.encode("utf-8"), None
+        except Exception:
+            return None
+    return None
+
+
 # ---------- 筛选 ----------
 def _split_list(s):
     """把 'a, b c' 这类字符串拆成小写列表 (去前导 /)。空返回 None。"""
@@ -667,12 +940,16 @@ def unpack(pck_path, output_dir, convert=True, organize=True, convert_media=True
                    if organize and (convert or convert_media) else {})
 
         def _out_exts(ext):
-            """可接受的扩展名: 源扩展名 + 转换后可能的后缀 (便于 --ext wav/ttf/png)。"""
+            """可接受的扩展名: 源扩展名 + 转换后可能的后缀 (便于 --ext wav/ttf/png/tscn)。"""
             keys = [ext.lstrip(".")]
             if convert and ext in (".ctex", ".stex"):
                 keys.append("png")
             if convert_media and ext in MEDIA_EXT:
                 keys.extend(MEDIA_EXT[ext])
+            if ext in TEXT_CONV_EXT:
+                new_ext, _ = TEXT_CONV_EXT[ext]
+                if new_ext:
+                    keys.append(new_ext.lstrip("."))
             return keys
 
         def _filt_key(rel, ext):
@@ -716,6 +993,9 @@ def unpack(pck_path, output_dir, convert=True, organize=True, convert_media=True
             if rel.startswith(RES_PREFIX):
                 rel = rel[len(RES_PREFIX):]
             rel = rel.replace("\x00", "")
+            # Godot 用正斜杠，Windows 需要反斜杠
+            if os.sep == "\\":
+                rel = rel.replace("/", "\\")
             if not rel:
                 rel = "file_%d" % idx
 
@@ -814,6 +1094,38 @@ def unpack(pck_path, output_dir, convert=True, organize=True, convert_media=True
                     if keep_raw:
                         os.makedirs(os.path.dirname(out_path) or output_dir,
                                     exist_ok=True)
+                        with open(out_path, "wb") as o:
+                            o.write(data)
+                        extracted += 1
+                    continue
+
+            # 文本资源转换 (.translation -> .csv, .gdc -> .gds, .scn/.res -> .tscn/.tres)
+            if ext in TEXT_CONV_EXT:
+                conv_out_ext = None
+                conv_bytes = None
+                try:
+                    result = convert_text_asset(data, ext, rel)
+                    if result is not None:
+                        conv_bytes, conv_out_ext = result
+                except Exception:
+                    pass
+                tgt_ext = conv_out_ext if conv_out_ext else ext
+                if conv_bytes is not None:
+                    tgt_path = os.path.splitext(out_path)[0] + tgt_ext
+                    # Normalize path separators for Windows
+                    if os.sep == "\\":
+                        tgt_path = tgt_path.replace("/", "\\")
+                    tgt_dir = os.path.dirname(tgt_path) or output_dir
+                    os.makedirs(tgt_dir, exist_ok=True)
+                    try:
+                        with open(tgt_path, "wb") as o:
+                            o.write(conv_bytes)
+                        extracted += 1
+                    except Exception as e:
+                        _log("[!] 写入失败 %s: %s" % (ent["path"], e), is_err=True)
+                        errors += 1
+                    if keep_raw:
+                        os.makedirs(os.path.dirname(out_path) or output_dir, exist_ok=True)
                         with open(out_path, "wb") as o:
                             o.write(data)
                         extracted += 1

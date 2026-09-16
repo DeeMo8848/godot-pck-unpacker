@@ -27,13 +27,16 @@ from godot_pck_unpacker import unpack, parse_header, parse_directory, RES_PREFIX
 # 注意: PCK 里**打包后**的音频是 .sample(Godot4 WAV) / .oggvorbisstr(Godot4 OGG),
 # 字体是 .fontdata; 而不是 .wav/.ogg/.ttf 等源格式。分类必须列打包后的扩展名, 否则会漏。
 CATEGORIES = {
-    "图像":   ["ctex", "stex", "png", "webp", "jpg", "jpeg", "bmp", "svg", "tga", "ico", "dds", "ktx", "exr", "hdr"],
-    "音效":   ["sample", "oggvorbisstr", "mp3str", "wav", "ogg", "mp3", "opus", "flac", "m4a"],
-    "字体":   ["fontdata", "ttf", "otf", "font", "woff", "woff2", "fnt"],
-    "脚本":   ["gd", "gdc", "cs"],
-    "场景":   ["tscn", "scn"],
-    "着色器": ["gdshader", "shader"],
-    "资源":   ["res", "tres"],
+    "全部":    None,
+    "图像":    ["ctex", "stex", "png", "webp", "jpg", "jpeg", "bmp", "svg", "tga", "ico", "dds", "ktx", "exr", "hdr"],
+    "音效":    ["sample", "oggvorbisstr", "mp3str", "wav", "ogg", "mp3", "opus", "flac", "m4a"],
+    "字体":    ["fontdata", "ttf", "otf", "font", "woff", "woff2", "fnt"],
+    "脚本":    ["gd", "gdc", "gds", "cs"],
+    "场景":    ["scn", "res", "tscn", "tres"],
+    "着色器":  ["gdshader", "shader"],
+    "资源":    ["res", "tres"],
+    "配置":    ["csv", "cfg", "bin", "binary", "txt", "gdextension"],
+    "语言包":  ["translation", "csv"],
 }
 
 # ---------- Windows 拖拽支持 (ctypes 子类化 WNDPROC) ----------

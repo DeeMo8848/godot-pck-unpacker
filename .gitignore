@@ -17,3 +17,10 @@ __pycache__/
 # 测试残留 (非源码)
 test_filter/
 test_filter2/
+
+# Build
+__build.ps1
+__build_log.txt
+__xlate_*.txt
+# Test outputs
+"_test_all2"

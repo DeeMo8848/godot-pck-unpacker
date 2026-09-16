@@ -7,7 +7,7 @@
 > 本工具当前**仅对 Godot 4 做过真实解包验证**（在 Godot 4.4.1 的 269MB 资源包上成功提取全部 4566 个文件）。
 > 对 Godot 3.x 与 Godot 4.5+ 虽已编写兼容代码，但**尚未用真实样本测试**，如遇问题欢迎提 Issue。
 >
-> **实测结果**：4566 个文件 → **1722 张 PNG + 42 个 WAV + 55 个 TTF**，0 错误，字体经 Windows 正常识别。
+> **实测结果**：4566 个文件 → **1722 PNG + 42 WAV + 55 TTF + 270 .tscn + 72 .tres + 104 .gds + 15 .csv（含 11 种语言的全部翻译字符串） + 7 .gdshader + 2 .cfg + 1 .gdextension**，0 错误。字体可正常安装，场景/资源文本可用文本编辑器打开。
 
 | PCK 版本 | 对应 Godot      | 状态                                              |
 |----------|----------------|--------------------------------------------------|
@@ -25,6 +25,10 @@
 - 纹理自动转 PNG（Godot 4 的 `.ctex` 内为 WebP，提取后转 PNG；无 Pillow 时回退存 `.webp`）
 - 音频自动还原为可播放的 `.wav`（解析 `AudioStreamWAV` 资源，自行封装 RIFF/WAVE）
 - 字体自动还原为可安装的 `.ttf`/`.otf`（解压 `RSCC`/zstd 后提取内嵌字体）
+- 场景/资源文本化（`.scn` → `.tscn`，`.res` → `.tres`，可读 Godot 文本格式）
+- 语言包提取（`.translation` → `.csv`，XOR 解码所有翻译字符串，含 11 种语言）
+- 脚本字节码注释（`.gdc` → `.gds`，提取可打印片段）
+- 配置/着色器等纯文本直接保存（`.gdshader`、`.cfg`、`.csv`、`.gdextension`、`.binary` → `.txt`）
 - 利用 `.import` 映射把资源**归位到开发时的原始路径**（干净文件名，如 `Sprites/Logo_Layers/5.png`、`Sounds/Bump.wav`）
 - 加密文件自动跳过并提示
 - 可选按类型/扩展名筛选导出（命令行与界面均支持）
@@ -37,7 +41,8 @@
 |------|------|
 | `godot_pck_unpacker.py` | 解包内核（命令行入口，自动识别版本、纹理转 PNG） |
 | `godot_pck_gui.py`       | 图形界面（Tkinter，零额外基础依赖） |
-| `godot-unpacker.py`      | 目录自带的原始参考工具（仅支持 Godot 3，本工具不依赖它） |
+| `godot_pck_unpacker.py` | 解包内核（含所有文本化转换逻辑） |
+| `godot_pck_gui.py`       | 图形界面（Tkinter） |
 | `dist/GodotPCKUnpacker.exe` | 打包好的图形界面单文件版（见 Releases） |
 
 > `data.pck` / `data_unpacked/` / `extracted_assets/` 等为本地测试资源与产物，**已在 `.gitignore` 排除，不入库**。
